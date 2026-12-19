@@ -222,8 +222,9 @@ def decide_exit(s, pos, now):
     pos["peak"] = max(pos["peak"], price)
     entry, a = pos["entry"], pos["atr"]
 
-    # break-even stop once +1 ATR in profit
-    if pos["peak"] >= entry + a and pos["stop"] < entry:
+    # break-even stop: only once the peak is past entry + fees + 1 ATR, so the
+    # new stop (entry + half the fees) is always below the market when it is set
+    if pos["peak"] >= entry * (1 + EST_ROUND_TRIP_COST) + a and pos["stop"] < entry:
         pos["stop"] = entry * (1 + EST_ROUND_TRIP_COST / 2)
     if price <= pos["stop"]:
         return "SELL_ALL", f"stop hit ${pos['stop']:,.2f}"
