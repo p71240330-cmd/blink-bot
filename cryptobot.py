@@ -50,10 +50,10 @@ ATR_TP_MULT         = 3.0
 ATR_TRAIL_MULT      = 1.5
 TP_SELL_FRACTION    = 0.50
 MIN_TP_PERCENT      = 0.003   # never target less than 0.3% (covers spread/fees)
-EST_ROUND_TRIP_COST = 0.002   # assumed 0.2% cost per round trip
+EST_ROUND_TRIP_COST = 0.05    # Blink fee: 5% per round trip
 
-MIN_TRADE_USD       = 1.00
-DUST_USD            = 0.50
+MIN_TRADE_USD       = 0.01
+DUST_USD            = 0.0001
 PAPER_START_USD     = float(os.getenv("PAPER_START_USD", "100"))
 STATE_FILE          = os.getenv("STATE_FILE", "state.json")
 GRAPHQL_URL = "https://api.blink.sv/graphql"
