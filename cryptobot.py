@@ -1,66 +1,109 @@
 """
-Blink BTC/USD bot — simplified, cloud-ready.
-Same strategy as before. Auto-detects mode:
-  - in VS Code terminal      -> interactive prompts (local)
-  - on Railway/VPS (no TTY)  -> non-interactive (cloud)
+Blink BTC/USD day trader.
+
+Trades the 1-minute chart all day (long-only, spot). Every decision is made from
+indicators and is logged with its reasons:
+
+  ENTRY  (needs score >= MIN_ENTRY_SCORE, and the higher-timeframe trend is not down)
+    + trend:     EMA9 > EMA21 > EMA50
+    + momentum:  RSI in 50-68 and rising, MACD histogram positive and rising
+    + pullback:  RSI < 35 or price under the lower Bollinger band, then a green bounce candle
+    + breakout:  price above the 20-candle high on above-average volume
+    + location:  price above VWAP
+  EXIT
+    - ATR stop (2 x ATR), moved to break-even once +1 ATR
+    - sell half at +3 x ATR, trail the rest 1.5 x ATR from the peak
+    - trend break (EMA9 crosses under EMA21 while in profit), RSI > 80, or max hold time
+  RISK
+    - position = POSITION_FRACTION of equity, daily loss limit, cooldown after exits,
+      trades must clear estimated round-trip costs.
+
+MODE: paper by default. Set TRADING_MODE=live (env var) to swap real funds.
+Uses BLINK_API_KEY env var if set, else the fallback key in this file (live mode).
 """
 import json
 import os
 import sys
 import time
-from collections import deque
+from datetime import datetime, timezone
+
 import requests
 
 # =====================================================================
-#  CONFIG
+#  CONFIG  (env var overrides where useful)
 # =====================================================================
-# Auto-detect: no terminal = cloud mode (no input() prompts)
-CLOUD_MODE = not sys.stdin.isatty()
-
-LIVE = True   # True = real swaps. False = simulate only (paper)
-
-# API key: read from BLINK_API_KEY env var first. Falls back to hardcoded
-# value for local convenience. On Railway, set BLINK_API_KEY in Variables
-# tab so this fallback is never used.
+LIVE = os.getenv("TRADING_MODE", "paper").strip().lower() == "live"
 API_KEY = os.getenv("BLINK_API_KEY", "").strip()
 if not API_KEY:
-    API_KEY = "blink_eg77bxnSrfk8Awv5NRC4Y1kzOmcygHT0EC9R6Y5v3NzL8P8noOXJIoxKk4Wr3WaP"
+    API_KEY = "blink_eg77bxnSrfk8Awv5NRC4Y1kzOmcygHT0EC9R6Y5v3NzL8P8noOXJIoxKk4Wr3WaP"   # fallback; env var BLINK_API_KEY takes priority
 
-# Strategy
-BUY_FRACTION        = 0.50   # spend this share of USD per dip-buy
-SELL_FRACTION       = 0.70   # sell this share of BTC at first take-profit
-BUY_DIP_PERCENT     = 0.02   # buy at 2% below 24h high
-TAKE_PROFIT_PERCENT = 0.03   # first sell at +3% from entry
-TRAIL_PERCENT       = 0.02   # sell remaining after TP if drops 2% from peak
-STOP_LOSS_PERCENT   = 0.10   # sell everything at -10% from entry
-PROFIT_TARGET_USD   = 2.00   # session profit target
+CHECK_INTERVAL      = 10      # seconds between cycles
+POSITION_FRACTION   = 0.50    # share of total equity used per trade
+MIN_ENTRY_SCORE     = 4       # out of 7 (see score_entry)
+COOLDOWN_SECONDS    = 120     # pause after an exit before re-entering
+MAX_HOLD_SECONDS    = 4 * 3600
+MAX_TRADES_PER_DAY  = 60
+DAILY_LOSS_LIMIT    = 0.03    # stop opening trades after -3% of day-start equity
 
-# Housekeeping
-MIN_POSITION_USD    = 0.00001   # BTC worth less than this = dust
-MIN_TRADE_USD       = 0.00001   # skip buys smaller than this
-CHECK_INTERVAL      = 15     # seconds between cycles
-STATE_FILE          = "state.json"
+ATR_STOP_MULT       = 2.0
+ATR_TP_MULT         = 3.0
+ATR_TRAIL_MULT      = 1.5
+TP_SELL_FRACTION    = 0.50
+MIN_TP_PERCENT      = 0.003   # never target less than 0.3% (covers spread/fees)
+EST_ROUND_TRIP_COST = 0.002   # assumed 0.2% cost per round trip
 
+MIN_TRADE_USD       = 1.00
+DUST_USD            = 0.50
+PAPER_START_USD     = float(os.getenv("PAPER_START_USD", "100"))
+STATE_FILE          = os.getenv("STATE_FILE", "state.json")
 GRAPHQL_URL = "https://api.blink.sv/graphql"
+UA = {"User-Agent": "blink-day-trader/1.0"}
 
 
 # ---------------------------------------------------------------------
-# PRICE FEED — 3 sources, first responder wins
+# MARKET DATA  — candles are dicts: t, o, h, l, c, v (oldest first)
 # ---------------------------------------------------------------------
-PROVIDERS = [
-    ("Coinbase", "https://api.coinbase.com/v2/prices/BTC-USD/spot",
-     lambda j: float(j["data"]["amount"])),
-    ("Binance", "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
-     lambda j: float(j["price"])),
-    ("CoinGecko", "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd",
-     lambda j: float(j["bitcoin"]["usd"])),
-]
+def _coinbase_candles(n):
+    r = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",
+                     params={"granularity": 60}, headers=UA, timeout=8)
+    r.raise_for_status()
+    rows = sorted(r.json(), key=lambda x: x[0])[-n:]
+    return [dict(t=x[0], l=float(x[1]), h=float(x[2]), o=float(x[3]),
+                 c=float(x[4]), v=float(x[5])) for x in rows]
+
+
+def _binance_candles(n):
+    r = requests.get("https://api.binance.com/api/v3/klines",
+                     params={"symbol": "BTCUSDT", "interval": "1m", "limit": n},
+                     headers=UA, timeout=8)
+    r.raise_for_status()
+    return [dict(t=x[0] / 1000, o=float(x[1]), h=float(x[2]), l=float(x[3]),
+                 c=float(x[4]), v=float(x[5])) for x in r.json()]
+
+
+def get_candles(n=200):
+    for name, fn in (("Coinbase", _coinbase_candles), ("Binance", _binance_candles)):
+        try:
+            c = fn(n)
+            if len(c) >= 60:
+                return c
+        except Exception as e:
+            print(f"  candles {name}: {e}")
+    return None
 
 
 def get_price():
-    for name, url, extract in PROVIDERS:
+    sources = [
+        ("Coinbase", "https://api.coinbase.com/v2/prices/BTC-USD/spot",
+         lambda j: float(j["data"]["amount"])),
+        ("Binance", "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
+         lambda j: float(j["price"])),
+        ("CoinGecko", "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd",
+         lambda j: float(j["bitcoin"]["usd"])),
+    ]
+    for name, url, extract in sources:
         try:
-            r = requests.get(url, timeout=8)
+            r = requests.get(url, headers=UA, timeout=8)
             r.raise_for_status()
             return extract(r.json())
         except Exception as e:
@@ -69,35 +112,141 @@ def get_price():
 
 
 # ---------------------------------------------------------------------
-# 24h HIGH
+# INDICATORS (pure functions)
 # ---------------------------------------------------------------------
-_history = deque()
+def ema(values, period):
+    k = 2 / (period + 1)
+    out, e = [], values[0]
+    for v in values:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
 
 
-def load_history():
-    try:
-        r = requests.get("https://api.binance.com/api/v3/klines",
-                         params={"symbol": "BTCUSDT", "interval": "1h", "limit": 24},
-                         timeout=10)
-        r.raise_for_status()
-        for row in r.json():
-            _history.append((row[0] / 1000, float(row[2])))   # row[2] = high
-        return True
-    except Exception as e:
-        print(f"  history: {e}")
-        return False
+def rsi(closes, period=14):
+    out = [50.0] * len(closes)
+    if len(closes) <= period:
+        return out
+    gains = losses = 0.0
+    for i in range(1, period + 1):
+        d = closes[i] - closes[i - 1]
+        gains += max(d, 0)
+        losses += max(-d, 0)
+    ag, al = gains / period, losses / period
+    for i in range(period, len(closes)):
+        if i > period:
+            d = closes[i] - closes[i - 1]
+            ag = (ag * (period - 1) + max(d, 0)) / period
+            al = (al * (period - 1) + max(-d, 0)) / period
+        out[i] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+    return out
 
 
-def add_price(price):
-    now = time.time()
-    _history.append((now, price))
-    cutoff = now - 24 * 3600
-    while _history and _history[0][0] < cutoff:
-        _history.popleft()
+def atr(candles, period=14):
+    trs = []
+    for i in range(1, len(candles)):
+        c, p = candles[i], candles[i - 1]["c"]
+        trs.append(max(c["h"] - c["l"], abs(c["h"] - p), abs(c["l"] - p)))
+    recent = trs[-period:]
+    return sum(recent) / len(recent)
 
 
-def high_24h():
-    return max((p for _, p in _history), default=0.0)
+def analyze(candles):
+    """Turn candles into the indicator snapshot the strategy reasons over."""
+    closes = [c["c"] for c in candles]
+    e9, e21, e50 = ema(closes, 9), ema(closes, 21), ema(closes, 50)
+    macd_line = [a - b for a, b in zip(ema(closes, 12), ema(closes, 26))]
+    sig = ema(macd_line, 9)
+    hist = [m - s for m, s in zip(macd_line, sig)]
+    r = rsi(closes)
+    # Bollinger(20, 2)
+    w = closes[-20:]
+    mid = sum(w) / 20
+    sd = (sum((x - mid) ** 2 for x in w) / 20) ** 0.5
+    # VWAP over the last 60 candles
+    w60 = candles[-60:]
+    vol = sum(c["v"] for c in w60) or 1.0
+    vwap = sum((c["h"] + c["l"] + c["c"]) / 3 * c["v"] for c in w60) / vol
+    prev20 = candles[-21:-1]
+    avg_vol = sum(c["v"] for c in prev20) / 20
+    # higher timeframe trend: 15-minute-equivalent slow EMA slope (EMA50 over 10 candles)
+    slope = (e50[-1] - e50[-11]) / e50[-11]
+    last = candles[-1]
+    return dict(
+        price=closes[-1], ema9=e9[-1], ema21=e21[-1], ema50=e50[-1],
+        ema9_prev=e9[-2], ema21_prev=e21[-2],
+        rsi=r[-1], rsi_prev=r[-4], macd_hist=hist[-1], macd_hist_prev=hist[-2],
+        bb_lower=mid - 2 * sd, bb_upper=mid + 2 * sd, vwap=vwap,
+        atr=atr(candles), high20=max(c["h"] for c in prev20),
+        vol_ratio=(last["v"] / avg_vol) if avg_vol else 1.0,
+        green=last["c"] > last["o"], slope50=slope,
+    )
+
+
+# ---------------------------------------------------------------------
+# DECISIONS (pure functions)
+# ---------------------------------------------------------------------
+def score_entry(s):
+    """Return (score, reasons, blocked_reason). Higher = better long setup."""
+    # hard filter: don't buy into a clear downtrend
+    if s["ema21"] < s["ema50"] and s["slope50"] < 0:
+        return 0, [], "downtrend (EMA21<EMA50, slope down)"
+    # hard filter: need enough volatility to beat costs
+    if s["atr"] * ATR_TP_MULT / s["price"] < EST_ROUND_TRIP_COST * 1.2:
+        return 0, [], "too quiet (ATR can't cover costs)"
+    if s["rsi"] > 75:
+        return 0, [], f"overbought (RSI {s['rsi']:.0f})"
+
+    score, why = 0, []
+    if s["ema9"] > s["ema21"] > s["ema50"]:
+        score += 2; why.append("trend up EMA9>21>50")
+    elif s["ema9"] > s["ema21"]:
+        score += 1; why.append("short trend up EMA9>21")
+    if 50 <= s["rsi"] <= 68 and s["rsi"] > s["rsi_prev"]:
+        score += 1; why.append(f"RSI {s['rsi']:.0f} rising")
+    if s["macd_hist"] > 0 and s["macd_hist"] > s["macd_hist_prev"]:
+        score += 1; why.append("MACD hist positive & rising")
+    if (s["rsi"] < 35 or s["price"] < s["bb_lower"]) and s["green"]:
+        score += 2; why.append("oversold bounce (green candle)")
+    if s["price"] > s["high20"] and s["vol_ratio"] > 1.3:
+        score += 1; why.append(f"breakout on volume x{s['vol_ratio']:.1f}")
+    if s["price"] > s["vwap"]:
+        score += 1; why.append("above VWAP")
+    return score, why, None
+
+
+def decide_exit(s, pos, now):
+    """pos: dict with entry, peak, stop, tp, tp_done, opened. Returns (action, reason).
+    action in None | 'SELL_PART' | 'SELL_ALL'. Mutates pos peak/stop."""
+    price = s["price"]
+    pos["peak"] = max(pos["peak"], price)
+    entry, a = pos["entry"], pos["atr"]
+
+    # break-even stop once +1 ATR in profit
+    if pos["peak"] >= entry + a and pos["stop"] < entry:
+        pos["stop"] = entry * (1 + EST_ROUND_TRIP_COST / 2)
+    if price <= pos["stop"]:
+        return "SELL_ALL", f"stop hit ${pos['stop']:,.2f}"
+    if pos["tp_done"]:
+        trail = pos["peak"] - ATR_TRAIL_MULT * a
+        if price <= max(trail, pos["stop"]):
+            return "SELL_ALL", f"trailing stop ${trail:,.2f} (peak ${pos['peak']:,.2f})"
+    elif price >= pos["tp"]:
+        return "SELL_PART", f"take-profit ${pos['tp']:,.2f}"
+    in_profit = price > entry * (1 + EST_ROUND_TRIP_COST)
+    if in_profit and s["ema9"] < s["ema21"] and s["ema9_prev"] >= s["ema21_prev"]:
+        return "SELL_ALL", "trend break (EMA9 crossed under EMA21)"
+    if s["rsi"] > 80 and in_profit:
+        return "SELL_ALL", f"RSI {s['rsi']:.0f} overheated"
+    if now - pos["opened"] > MAX_HOLD_SECONDS:
+        return "SELL_ALL", "max hold time reached"
+    return None, ""
+
+
+def new_position(price, a, now, entry_value_btc):
+    tp_dist = max(ATR_TP_MULT * a, price * MIN_TP_PERCENT)
+    return dict(entry=price, peak=price, atr=a, stop=price - ATR_STOP_MULT * a,
+                tp=price + tp_dist, tp_done=False, opened=now)
 
 
 # ---------------------------------------------------------------------
@@ -164,14 +313,16 @@ def swap_btc_to_usd(btc_id, usd_id, sats):
 
 
 # ---------------------------------------------------------------------
-# STATE
+# STATE  (position + daily risk counters; paper wallet in paper mode)
 # ---------------------------------------------------------------------
+def today():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 def load_state():
-    base = {
-        "in_position": False, "entry_price": None, "peak_price": None,
-        "tp_done": False, "session_profit": 0.0, "lifetime_profit": 0.0,
-        "trades": 0,
-    }
+    base = {"pos": None, "lifetime_profit": 0.0, "trades": 0, "last_exit": 0.0,
+            "day": today(), "day_start_equity": None, "day_trades": 0, "day_pnl": 0.0,
+            "paper_usd": PAPER_START_USD, "paper_sats": 0}
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE) as f:
@@ -182,8 +333,6 @@ def load_state():
 
 
 def save_state(st):
-    if not LIVE:
-        return
     try:
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w") as f:
@@ -194,244 +343,149 @@ def save_state(st):
 
 
 # ---------------------------------------------------------------------
-# PROMPT HELPER — returns default in cloud mode (no blocking)
+# WALLET LAYER  (live = Blink, paper = simulated in state)
 # ---------------------------------------------------------------------
-def ask(prompt, default=""):
-    if CLOUD_MODE:
-        return default
-    try:
-        return input(prompt).strip() or default
-    except EOFError:
-        return default
+def read_wallets(st):
+    """-> (btc_id, usd_id, sats, usd_cents) or None"""
+    if LIVE:
+        return get_wallets()
+    return "paper-btc", "paper-usd", int(st["paper_sats"]), int(round(st["paper_usd"] * 100))
+
+
+def do_buy(st, usd_id, btc_id, cents, price):
+    if LIVE:
+        return swap_usd_to_btc(usd_id, btc_id, cents)
+    st["paper_usd"] -= cents / 100
+    st["paper_sats"] += int(cents / 100 / price * 1e8 * (1 - EST_ROUND_TRIP_COST / 2))
+    return True
+
+
+def do_sell(st, btc_id, usd_id, sats, price):
+    if LIVE:
+        return swap_btc_to_usd(btc_id, usd_id, sats)
+    st["paper_sats"] -= sats
+    st["paper_usd"] += sats / 1e8 * price * (1 - EST_ROUND_TRIP_COST / 2)
+    return True
 
 
 # ---------------------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------------------
+def roll_day(st, equity):
+    if st["day"] != today() or st["day_start_equity"] is None:
+        st.update(day=today(), day_start_equity=equity, day_trades=0, day_pnl=0.0)
+        save_state(st)
+
+
 def main():
-    mode = "LIVE" if LIVE else "PAPER"
-    where = "CLOUD" if CLOUD_MODE else "LOCAL"
     print("=" * 64)
-    print(f"  Blink BTC/USD Bot   [{mode}]  [{where}]")
+    print(f"  Blink BTC/USD Day Trader   [{'LIVE - REAL MONEY' if LIVE else 'PAPER'}]")
     print("=" * 64)
-    print(f"  BUY: {BUY_FRACTION*100:.0f}% of USD at -{BUY_DIP_PERCENT*100:.1f}% from 24h high")
-    print(f"  TP : {SELL_FRACTION*100:.0f}% at +{TAKE_PROFIT_PERCENT*100:.1f}%, "
-          f"rest trails {TRAIL_PERCENT*100:.1f}% from peak")
-    print(f"  SL : -{STOP_LOSS_PERCENT*100:.1f}% from entry")
-    print(f"  Goal: ${PROFIT_TARGET_USD:.2f} session profit")
-    print("=" * 64)
-
-    if LIVE and not CLOUD_MODE:
-        print("⚠️  LIVE MODE — REAL MONEY")
-        if input("Type YES to proceed: ").strip() != "YES":
-            print("Cancelled.")
-            return
-        print()
-
-    print("Loading 24h history...")
-    if load_history():
-        print(f"  loaded, 24h high = ${high_24h():,.2f}")
-    else:
-        print("  will build history as it runs")
-    print()
-
-    print("Fetching price...")
-    price = None
-    for _ in range(5):
-        price = get_price()
-        if price:
-            break
-        time.sleep(5)
-    if price is None:
-        print("Could not fetch price.")
-        return
-
-    w = get_wallets()
-    if w is None:
-        print("Could not read wallets — check API key.")
-        return
-    btc_id, usd_id, btc_sats, usd_cents = w
-    btc_value = btc_sats / 1e8 * price
-    print(f"  BTC: {btc_sats} sats (${btc_value:.2f})")
-    print(f"  USD: ${usd_cents/100:.2f}")
-    print()
+    if LIVE and not API_KEY:
+        print("TRADING_MODE=live but BLINK_API_KEY is not set. Exiting.")
+        sys.exit(1)
+    if not LIVE:
+        print(f"  paper wallet starts at ${PAPER_START_USD:.2f}. "
+              "Set TRADING_MODE=live to trade for real.")
 
     st = load_state()
-    holding = btc_value >= MIN_POSITION_USD
-
-    # Startup reconciliation
-    if holding and not st["in_position"]:
-        print(f"  📌 Wallet has ${btc_value:.2f} BTC — taking over management.")
-        st["in_position"] = True
-        if st["entry_price"] is None:
-            ans = ask(f"  Your average entry price in USD? [Enter = ${price:,.2f}]: ", "")
-            try:
-                st["entry_price"] = float(ans.replace(",", "").replace("$", "")) if ans else price
-            except ValueError:
-                st["entry_price"] = price
-            st["peak_price"] = max(st["entry_price"], price)
-        save_state(st)
-    elif not holding and st["in_position"]:
-        print("  ⚠️ State says BTC but wallet has none — resetting to USD")
-        st.update(in_position=False, entry_price=None, peak_price=None, tp_done=False)
-        save_state(st)
-
-    print(f"\nRunning. Check every {CHECK_INTERVAL}s. Ctrl+C to stop.\n")
+    print(f"Running. Cycle every {CHECK_INTERVAL}s.\n")
 
     while True:
         try:
+            candles = get_candles()
             price = get_price()
-            if price is None:
-                print("  no price — sleep 60s")
-                time.sleep(60)
+            if not candles or price is None:
+                print("  no market data - retry in 30s")
+                time.sleep(30)
                 continue
+            candles[-1] = dict(candles[-1], c=price,
+                               h=max(candles[-1]["h"], price), l=min(candles[-1]["l"], price))
+            s = analyze(candles)
 
-            add_price(price)
-            h24 = high_24h()
-
-            w = get_wallets()
+            w = read_wallets(st)
             if w is None:
-                print("  wallet read failed — retry in 30s")
+                print("  wallet read failed - retry")
                 time.sleep(CHECK_INTERVAL)
                 continue
+            btc_id, usd_id, sats, cents = w
+            btc_usd, usd = sats / 1e8 * price, cents / 100
+            equity = btc_usd + usd
+            roll_day(st, equity)
+            now = time.time()
 
-            btc_id, usd_id, btc_sats, usd_cents = w
-            btc_usd = btc_sats / 1e8 * price
-            usd = usd_cents / 100
-            pos = "BTC" if st["in_position"] else "USD"
+            # reconcile: state vs wallet
+            holding = btc_usd >= DUST_USD
+            if holding and not st["pos"]:
+                print(f"  adopting ${btc_usd:.2f} BTC found in wallet at ${price:,.2f}")
+                st["pos"] = new_position(price, s["atr"], now, btc_usd)
+                save_state(st)
+            elif not holding and st["pos"]:
+                print("  state had a position but wallet is empty - resetting")
+                st["pos"] = None
+                save_state(st)
 
-            print(f"[{time.strftime('%H:%M:%S')}] ${price:,.2f}  "
-                  f"24hH ${h24:,.2f}  {pos}  "
-                  f"session ${st['session_profit']:+.2f}  "
-                  f"life ${st['lifetime_profit']:+.2f}  "
-                  f"trades {st['trades']}")
-            print(f"  wallet: {btc_sats} sats (${btc_usd:.2f}) + "
-                  f"${usd:.2f} = ${btc_usd+usd:.2f}")
+            pos = st["pos"]
+            print(f"[{time.strftime('%H:%M:%S')}] ${price:,.2f} RSI {s['rsi']:.0f} "
+                  f"EMA9/21/50 {s['ema9']:,.0f}/{s['ema21']:,.0f}/{s['ema50']:,.0f} "
+                  f"ATR ${s['atr']:.1f} | equity ${equity:.2f} day {st['day_pnl']:+.2f} "
+                  f"trades {st['day_trades']}")
 
-            # -------- BUY branch --------
-            if not st["in_position"]:
-                dip_target = h24 * (1 - BUY_DIP_PERCENT)
-                if price <= dip_target and usd_cents >= int(MIN_TRADE_USD * 100):
-                    spend = int(usd_cents * BUY_FRACTION)
-                    print(f"  🟡 BUY ${spend/100:.2f} @ ${price:,.2f}  "
-                          f"(dip <= ${dip_target:,.2f})")
-                    if LIVE:
-                        ok = swap_usd_to_btc(usd_id, btc_id, spend)
-                    else:
-                        print("  [DRY] swap skipped")
-                        ok = True
-                    if ok:
-                        st.update(in_position=True, entry_price=price,
-                                  peak_price=price, tp_done=False)
+            if pos:
+                action, reason = decide_exit(s, pos, now)
+                save_state(st)
+                if action:
+                    sell = sats if action == "SELL_ALL" else int(sats * TP_SELL_FRACTION)
+                    print(f"  SELL {action} {sell} sats @ ${price:,.2f}: {reason}")
+                    if do_sell(st, btc_id, usd_id, sell, price):
+                        pnl = (price - pos["entry"]) * sell / 1e8
+                        st["day_pnl"] += pnl
+                        st["lifetime_profit"] += pnl
                         st["trades"] += 1
+                        st["day_trades"] += 1
+                        if action == "SELL_ALL":
+                            st["pos"] = None
+                            st["last_exit"] = now
+                        else:
+                            pos["tp_done"] = True
                         save_state(st)
-                        print("  ✅ Bought")
+                        print(f"  done, P&L ${pnl:+.2f}")
                     else:
-                        print("  ❗ swap failed — unchanged")
+                        print("  sell failed - will retry")
                 else:
-                    print(f"  ⏳ waiting for dip <= ${dip_target:,.2f}")
-
-            # -------- SELL branch --------
+                    print(f"  holding: entry ${pos['entry']:,.2f} stop ${pos['stop']:,.2f} "
+                          f"tp ${pos['tp']:,.2f}{' (trailing)' if pos['tp_done'] else ''}")
             else:
-                entry = st["entry_price"] or price
-                peak = st["peak_price"] or entry
-                if price > peak:
-                    peak = price
-                    st["peak_price"] = peak
-                    save_state(st)
-
-                tp_price = entry * (1 + TAKE_PROFIT_PERCENT)
-                sl_price = entry * (1 - STOP_LOSS_PERCENT)
-
-                triggered = None
-                if price <= sl_price:
-                    triggered = "STOP_LOSS"
-                elif not st["tp_done"] and price >= tp_price:
-                    triggered = "TAKE_PROFIT"
-                elif st["tp_done"]:
-                    trail_price = max(peak * (1 - TRAIL_PERCENT), entry)
-                    if price <= trail_price:
-                        triggered = "TRAIL_EXIT"
-
-                if triggered == "STOP_LOSS":
-                    print(f"  🔴 STOP LOSS @ ${price:,.2f}  (entry ${entry:,.2f})")
-                    if LIVE:
-                        ok = swap_btc_to_usd(btc_id, usd_id, btc_sats)
+                blocked = None
+                if st["day_trades"] >= MAX_TRADES_PER_DAY:
+                    blocked = "daily trade cap"
+                elif st["day_pnl"] <= -DAILY_LOSS_LIMIT * st["day_start_equity"]:
+                    blocked = "daily loss limit hit - paused until 00:00 UTC"
+                elif now - st["last_exit"] < COOLDOWN_SECONDS:
+                    blocked = "cooldown after last exit"
+                if not blocked:
+                    score, why, blocked = score_entry(s)
+                if blocked:
+                    print(f"  no entry: {blocked}")
+                elif score >= MIN_ENTRY_SCORE:
+                    spend = min(usd, equity * POSITION_FRACTION)
+                    if spend < MIN_TRADE_USD:
+                        print("  signal but not enough USD")
                     else:
-                        print(f"  [DRY] sell {btc_sats} sats")
-                        ok = True
-                    if ok:
-                        pnl = (price - entry) * btc_sats / 1e8
-                        st["session_profit"] += pnl
-                        st["lifetime_profit"] += pnl
-                        st["trades"] += 1
-                        st.update(in_position=False, entry_price=None,
-                                  peak_price=None, tp_done=False)
-                        save_state(st)
-                        print(f"  ✅ Sold, P&L ${pnl:+.2f}")
-
-                elif triggered == "TAKE_PROFIT":
-                    sell_sats = int(btc_sats * SELL_FRACTION)
-                    print(f"  🟢 TAKE PROFIT @ ${price:,.2f}  "
-                          f"(target ${tp_price:,.2f}, selling {SELL_FRACTION*100:.0f}%)")
-                    if LIVE:
-                        ok = swap_btc_to_usd(btc_id, usd_id, sell_sats)
-                    else:
-                        print(f"  [DRY] sell {sell_sats} sats")
-                        ok = True
-                    if ok:
-                        pnl = (price - entry) * sell_sats / 1e8
-                        st["session_profit"] += pnl
-                        st["lifetime_profit"] += pnl
-                        st["trades"] += 1
-                        st["tp_done"] = True
-                        save_state(st)
-                        print(f"  ✅ Sold, P&L ${pnl:+.2f}")
-
-                        if st["session_profit"] >= PROFIT_TARGET_USD:
-                            print(f"\n  💰 SESSION TARGET: ${st['session_profit']:.2f}")
-                            if CLOUD_MODE:
-                                st["session_profit"] = 0.0
-                                save_state(st)
-                                print("  ▶️  auto-continue (cloud mode)")
-                            else:
-                                if ask("  Continue trading? [y/n]: ", "n").lower() == "y":
-                                    st["session_profit"] = 0.0
-                                    save_state(st)
-                                    print("  ▶️  continuing")
-                                else:
-                                    print("  Stopped.")
-                                    return
-
-                elif triggered == "TRAIL_EXIT":
-                    trail_price = max(peak * (1 - TRAIL_PERCENT), entry)
-                    print(f"  🟢 TRAIL EXIT @ ${price:,.2f}  "
-                          f"(peak ${peak:,.2f}, trail ${trail_price:,.2f})")
-                    if LIVE:
-                        ok = swap_btc_to_usd(btc_id, usd_id, btc_sats)
-                    else:
-                        print(f"  [DRY] sell {btc_sats} sats")
-                        ok = True
-                    if ok:
-                        pnl = (price - entry) * btc_sats / 1e8
-                        st["session_profit"] += pnl
-                        st["lifetime_profit"] += pnl
-                        st["trades"] += 1
-                        st.update(in_position=False, entry_price=None,
-                                  peak_price=None, tp_done=False)
-                        save_state(st)
-                        print(f"  ✅ Sold, P&L ${pnl:+.2f}")
-
+                        print(f"  BUY ${spend:.2f} @ ${price:,.2f} score {score}: {'; '.join(why)}")
+                        if do_buy(st, usd_id, btc_id, int(spend * 100), price):
+                            st["pos"] = new_position(price, s["atr"], now, spend)
+                            st["trades"] += 1
+                            st["day_trades"] += 1
+                            save_state(st)
+                            p = st["pos"]
+                            print(f"  done. stop ${p['stop']:,.2f} target ${p['tp']:,.2f}")
+                        else:
+                            print("  buy failed - unchanged")
                 else:
-                    if st["tp_done"]:
-                        trail_price = max(peak * (1 - TRAIL_PERCENT), entry)
-                        print(f"  ⏳ trailing: sell <= ${trail_price:,.2f}  "
-                              f"(peak ${peak:,.2f})  SL<=${sl_price:,.2f}")
-                    else:
-                        print(f"  ⏳ TP>={tp_price:,.2f}  SL<={sl_price:,.2f}")
+                    print(f"  watching: score {score}/{MIN_ENTRY_SCORE} ({'; '.join(why) or 'nothing'})")
 
             time.sleep(CHECK_INTERVAL)
-
         except KeyboardInterrupt:
             raise
         except Exception as e:
