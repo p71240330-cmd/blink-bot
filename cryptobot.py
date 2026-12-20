@@ -49,7 +49,7 @@ ATR_STOP_MULT       = 2.0
 ATR_TP_MULT         = 3.0
 ATR_TRAIL_MULT      = 1.5
 TP_SELL_FRACTION    = 0.50
-MIN_TP_PERCENT      = 0.003   # never target less than 0.3% (covers spread/fees)
+MIN_TP_PERCENT      = 0.015   # never target less than 1.5% (must clear the 1% round-trip fee)
 EST_ROUND_TRIP_COST = 0.01    # Blink fee: 0.5% per swap, 1% per round trip
 
 MIN_TRADE_USD       = 0.01
@@ -191,9 +191,8 @@ def score_entry(s):
     # hard filter: don't buy into a clear downtrend
     if s["ema21"] < s["ema50"] and s["slope50"] < 0:
         return 0, [], "downtrend (EMA21<EMA50, slope down)"
-    # hard filter: need enough volatility to beat costs
-    if s["atr"] * ATR_TP_MULT / s["price"] < EST_ROUND_TRIP_COST * 1.2:
-        return 0, [], "too quiet (ATR can't cover costs)"
+    # costs are covered by MIN_TP_PERCENT (floors the take-profit distance); gating on
+    # ATR here blocked every entry once fees were 1% round trip
     if s["rsi"] > 75:
         return 0, [], f"overbought (RSI {s['rsi']:.0f})"
 
