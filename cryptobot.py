@@ -243,6 +243,14 @@ def decide_exit(s, pos, now):
     return None, ""
 
 
+def net_pnl(entry, exit_price, sats):
+    """Profit in USD after the Blink fee on both swaps (half the round trip each)."""
+    f = EST_ROUND_TRIP_COST / 2
+    cost = sats / 1e8 * entry * (1 + f)
+    proceeds = sats / 1e8 * exit_price * (1 - f)
+    return proceeds - cost
+
+
 def new_position(price, a, now, entry_value_btc):
     tp_dist = max(ATR_TP_MULT * a, price * MIN_TP_PERCENT)
     return dict(entry=price, peak=price, atr=a, stop=price - ATR_STOP_MULT * a,
@@ -428,7 +436,7 @@ def main():
             pos = st["pos"]
             print(f"[{time.strftime('%H:%M:%S')}] ${price:,.2f} RSI {s['rsi']:.0f} "
                   f"EMA9/21/50 {s['ema9']:,.0f}/{s['ema21']:,.0f}/{s['ema50']:,.0f} "
-                  f"ATR ${s['atr']:.1f} | equity ${equity:.2f} day {st['day_pnl']:+.2f} "
+                  f"ATR ${s['atr']:.1f} | equity ${equity:.2f} day {st['day_pnl']:+.4f} "
                   f"trades {st['day_trades']}")
 
             if pos:
@@ -438,7 +446,7 @@ def main():
                     sell = sats if action == "SELL_ALL" else int(sats * TP_SELL_FRACTION)
                     print(f"  SELL {action} {sell} sats @ ${price:,.2f}: {reason}")
                     if do_sell(st, btc_id, usd_id, sell, price):
-                        pnl = (price - pos["entry"]) * sell / 1e8
+                        pnl = net_pnl(pos["entry"], price, sell)
                         st["day_pnl"] += pnl
                         st["lifetime_profit"] += pnl
                         st["trades"] += 1
@@ -449,7 +457,7 @@ def main():
                         else:
                             pos["tp_done"] = True
                         save_state(st)
-                        print(f"  done, P&L ${pnl:+.2f}")
+                        print(f"  done, net P&L (after fees) ${pnl:+.4f}")
                     else:
                         print("  sell failed - will retry")
                 else:
